@@ -418,7 +418,7 @@ def scrape_dynamite(start_url: str, config: dict) -> List[dict]:
     title_keywords  = [k.lower() for k in config.get("title_keywords",       _DEFAULT_TITLE_KEYWORDS)]
     excl_titles     = [k.lower() for k in config.get("excluded_titles",      list(_DEFAULT_EXCLUDED_TITLES))]
     excl_words      = [k.lower() for k in config.get("excluded_title_words", list(_DEFAULT_EXCLUDED_TITLE_WORDS))]
-    max_candidates  = int(config.get("max_candidates") or MAX_CANDIDATES)
+    max_candidates  = int(os.environ.get("MAX_CANDIDATES_OVERRIDE") or config.get("max_candidates") or MAX_CANDIDATES)
 
     query            = _extract_search_text(start_url)
     category_filters = _extract_category_filters(start_url)
@@ -564,6 +564,11 @@ if __name__ == "__main__":
         _apply_url   = _job.get("apply_url") or _listing_url
         _job["url"]          = _apply_url
         _job["linkedin_url"] = _listing_url
+
+    from run_collected import collect_only_path, dump_candidates
+    if collect_only_path():
+        dump_candidates(_candidates, "dynamite")
+        sys.exit(0)
 
     log("\n[Dynamite] Handing off to resume pipeline...\n")
     from resume_pipeline import run_pipeline

@@ -652,12 +652,85 @@ def collect_cards_on_page(page, min_cards=200, slow=False):
     return best_cards
 
 
+NEW_LAYOUT_CARD_SELECTOR = '[role="button"][componentkey^="job-card-component-ref-"]'
+
+
+def _extract_new_layout_jobs(page, title_filters=None):
+    """LinkedIn's newer /jobs/search-results/ and collection pages have none of
+    the old li/scaffold/job-card-container markup and no /jobs/view/ anchors —
+    each card is a div[role=button] whose componentkey carries the job id, with
+    obfuscated, build-hashed classes. Reads id + the card's text lines instead:
+    "Title (Verified job)", "Title", "Company", "Location", ...
+    Returns a list of (job_or_reason) like extract_job_from_card."""
+    if title_filters:
+        title_keywords, excl_titles, excl_words = title_filters
+    else:
+        title_keywords = _DEFAULT_TITLE_KEYWORDS
+        excl_titles    = _DEFAULT_EXCLUDED_TITLES
+        excl_words     = _DEFAULT_EXCLUDED_TITLE_WORDS
+
+    raw = page.evaluate("""(sel) => [...document.querySelectorAll(sel)].map(e => ({
+        id: e.getAttribute('componentkey').replace('job-card-component-ref-', ''),
+        lines: (e.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean).slice(0, 6)
+    }))""", NEW_LAYOUT_CARD_SELECTOR)
+
+    results = []
+    for r in raw:
+        lines = r["lines"]
+        if not r["id"].isdigit() or not lines:
+            results.append("no_data")
+            continue
+        title = normalize_title(re.sub(r"\s*\((?:Verified job|Promoted|Viewed)\)\s*$", "", lines[0]))
+        rest = lines[1:]
+        if rest and rest[0].strip().lower() == title.lower():
+            rest = rest[1:]
+        company  = rest[0] if rest else ""
+        location = rest[1] if len(rest) > 1 else ""
+        if not title:
+            results.append("no_data")
+            continue
+        tl = title.lower()
+        if any(exc in tl for exc in excl_titles) or any(
+                re.search(r"\b" + re.escape(w) + r"\b", tl) for w in excl_words):
+            results.append("excluded")
+            continue
+        if title_keywords and not any(t in tl for t in title_keywords):
+            results.append("not_matched")
+            continue
+        results.append({
+            "title": title, "company": company, "location": location,
+            "url": f"https://www.linkedin.com/jobs/view/{r['id']}",
+        })
+    return results
+
+
 def extract_jobs_from_page(page, seen_ids, min_cards=200, slow=False, title_filters=None):
     """Collects cards on the current page, extracts job data, and reports filter stats."""
     jobs = []
     cards = collect_cards_on_page(page, min_cards=min_cards, slow=slow)
 
     stats = {"no_data": 0, "excluded": 0, "not_matched": 0, "dup": 0, "kept": 0}
+
+    if not cards:
+        try:
+            new_results = _extract_new_layout_jobs(page, title_filters)
+        except Exception:
+            new_results = []
+        if new_results:
+            print(f"      (matched {len(new_results)} cards via new LinkedIn layout)")
+        for result in new_results:
+            if isinstance(result, str):
+                if result in stats:
+                    stats[result] += 1
+                continue
+            job_id = extract_job_id(result["url"])
+            if job_id in seen_ids:
+                stats["dup"] += 1
+                continue
+            seen_ids.add(job_id)
+            result["linkedin_url"] = result["url"]
+            jobs.append(result)
+            stats["kept"] += 1
 
     for card in cards:
         try:
@@ -714,6 +787,7 @@ def scrape_linkedin(keywords, location, applied_pairs, applied_urls):
     """
     config         = _load_config()
     top_applicant  = config.get("top_applicant", False)
+    max_candidates = int(os.environ.get("MAX_CANDIDATES_OVERRIDE") or config.get("max_candidates") or MIN_CANDIDATES)
     preferred_locs = config.get("preferred_locations", ["remote", "miami"])
     title_filters  = _load_title_filters(config)
 
@@ -735,7 +809,8 @@ def scrape_linkedin(keywords, location, applied_pairs, applied_urls):
 
         CARD_WAIT_SELECTOR = (
             '[data-entity-urn*="jobPosting"], li[data-occludable-job-id], '
-            'li.scaffold-layout__list-item, div.job-card-container, [data-job-id]'
+            'li.scaffold-layout__list-item, div.job-card-container, [data-job-id], '
+            + NEW_LAYOUT_CARD_SELECTOR
         )
 
         def render_all_cards(page):
@@ -783,6 +858,8 @@ def scrape_linkedin(keywords, location, applied_pairs, applied_urls):
         NEXT_BTN_SELECTORS = [
             "button[aria-label='Next']",
             "button[aria-label='View next page']",
+            "button[data-testid='pagination-controls-next-button-visible']",
+            "button:has-text('Next')",
             ".artdeco-pagination__button--next",
             "li.artdeco-pagination__indicator--next button",
             "button.artdeco-pagination__button[data-test-pagination-next-btn]",
@@ -854,12 +931,22 @@ def scrape_linkedin(keywords, location, applied_pairs, applied_urls):
             "LinkedIn: Recommended"
         )
 
-        # ── Phase 2: Search results — paginate until MIN_CANDIDATES reached or pages exhausted ──
-        print(f"\n[LinkedIn — Phase 2] Keyword search: '{keywords}' | {location}")
+        # ── Phase 2: user-pasted LinkedIn search/collection URL (optional) ──
+        # Paginated by the Next button like the collections above (works for
+        # /jobs/search/ result pages too), exhausted before the keyword search.
+        custom_url = (config.get("linkedin_url") or "").strip()
+        if custom_url and len(candidates) < max_candidates:
+            print(f"\n[LinkedIn — Phase 2] Custom URL: {custom_url}")
+            scrape_collection(custom_url, "LinkedIn: Custom URL")
+        elif custom_url:
+            print("\n[LinkedIn — Phase 2] Custom URL skipped — candidate target already reached")
+
+        # ── Phase 3: Search results — paginate until MIN_CANDIDATES reached or pages exhausted ──
+        print(f"\n[LinkedIn — Phase 3] Keyword search: '{keywords}' | {location}")
         max_pages = 10
 
         for page_num in range(max_pages):
-            if len(candidates) >= MIN_CANDIDATES:
+            if len(candidates) >= max_candidates:
                 print(f"\n   Reached {len(candidates)} candidates — done scraping")
                 break
 
@@ -1289,7 +1376,13 @@ def main():
     # 6. Print results
     print_results(ranked)
 
-    # 7. Optionally feed into resume pipeline
+    # 7. Optionally feed into resume pipeline (or, when the /run endpoint is
+    #    combining several sources, just save the candidates for the joint pass)
+    from run_collected import collect_only_path, dump_candidates
+    if collect_only_path():
+        dump_candidates(ranked, "linkedin")
+        return ranked
+
     if "--resume" in sys.argv and ranked:
         from resume_pipeline import run_pipeline
         run_pipeline(ranked)

@@ -700,7 +700,7 @@ async def scrape_indeed(start_url: str, config: dict) -> List[dict]:
     title_keywords  = [k.lower() for k in config.get("title_keywords",       _DEFAULT_TITLE_KEYWORDS)]
     excl_titles     = [k.lower() for k in config.get("excluded_titles",      list(_DEFAULT_EXCLUDED_TITLES))]
     excl_words      = [k.lower() for k in config.get("excluded_title_words", list(_DEFAULT_EXCLUDED_TITLE_WORDS))]
-    max_candidates  = int(config.get("max_candidates") or MAX_CANDIDATES)
+    max_candidates  = int(os.environ.get("MAX_CANDIDATES_OVERRIDE") or config.get("max_candidates") or MAX_CANDIDATES)
 
     log("[Pipeline Settings — applied to all scrapers]")
     log(f"  Preferred locations : {preferred_locs}")
@@ -920,6 +920,11 @@ if __name__ == "__main__":
     # No field remap needed here (unlike dynamite_scraper.py / builtin_scraper.py):
     # url/linkedin_url are both the listing URL at this point; resolve_apply_url
     # upgrades url to the employer's real link for jobs that clear the threshold.
+    from run_collected import collect_only_path, dump_candidates
+    if collect_only_path():
+        dump_candidates(_candidates, "indeed")
+        sys.exit(0)
+
     log("\n[Indeed] Handing off to resume pipeline...\n")
     from resume_pipeline import run_pipeline
     run_pipeline(_candidates, resolve_apply_url=resolve_apply_url)
