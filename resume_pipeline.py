@@ -261,6 +261,23 @@ def _indeed_job_key(url: str) -> str:
     return (qs.get("vjk", qs.get("jk", [""]))[0] or "").strip()
 
 
+def _zip_listing_key(url: str) -> str:
+    """The `lk` param of a ZipRecruiter search/listing URL — its real identity.
+    Same trap as Indeed: normalize_url strips the query string, so every
+    1-click ZipRecruiter listing (URL == listing URL) collapses to a bare
+    "ziprecruiter.com/jobs-search" and would mark every later ZipRecruiter
+    job as already logged. Returns '' for anything else (employer apply URLs
+    on other domains dedup normally)."""
+    from urllib.parse import urlparse, parse_qs
+    u = (url or "").lower()
+    if "ziprecruiter.com/jobs-search" not in u:
+        return ""
+    try:
+        return (parse_qs(urlparse(u).query).get("lk", [""])[0] or "").strip()
+    except Exception:
+        return ""
+
+
 def load_applied_from_sheet(service):
     """
     Reads the Applications + Skips tabs fresh from the Sheet and returns
@@ -303,6 +320,10 @@ def load_applied_from_sheet(service):
                         # "indeed.com/jobs" that matches every Indeed job.
                         applied_urls.add(f"indeed-jk:{ijk}")
                         continue
+                    zlk = _zip_listing_key(val)
+                    if zlk:
+                        applied_urls.add(f"zip-lk:{zlk}")
+                        continue
                     norm = normalize_url(val)
                     if norm and norm.startswith("http"):
                         applied_urls.add(norm)
@@ -323,6 +344,11 @@ def is_already_logged(job: dict, applied_pairs: set, applied_urls: set) -> bool:
         if ijk:
             # Indeed URL: key only, never normalize_url — see _indeed_job_key.
             if f"indeed-jk:{ijk}" in applied_urls:
+                return True
+            continue
+        zlk = _zip_listing_key(val)
+        if zlk:
+            if f"zip-lk:{zlk}" in applied_urls:
                 return True
             continue
         norm = normalize_url(val)
@@ -432,6 +458,23 @@ def log_job_to_sheet(job, score, assessment, tab_name="Applications", drive_link
             spreadsheetId=SHEET_ID, range=f"{tab_name}!A:ZZ"
         ).execute().get("values", [])
         next_row = len(existing) + 1  # 1-indexed; row 1 is the header
+
+        # Grow the grid first if the target row is past its bottom — a full
+        # tab otherwise fails with "Range exceeds grid limits" and the job
+        # (resume already built and uploaded) never reaches the sheet.
+        gid = _get_sheet_gid(service, tab_name)
+        grid = service.spreadsheets().get(
+            spreadsheetId=SHEET_ID, fields="sheets(properties(sheetId,gridProperties(rowCount)))"
+        ).execute()
+        row_count = next(
+            (s["properties"]["gridProperties"]["rowCount"]
+             for s in grid["sheets"] if s["properties"]["sheetId"] == gid), next_row)
+        if next_row > row_count:
+            add = max(100, next_row - row_count)
+            service.spreadsheets().batchUpdate(spreadsheetId=SHEET_ID, body={
+                "requests": [{"appendDimension": {"sheetId": gid, "dimension": "ROWS", "length": add}}]
+            }).execute()
+            print(f"      (grid was full at {row_count} rows — added {add} rows to {tab_name})")
 
         last_col = _col_letter(num_cols - 1)
         range_name = f"{tab_name}!A{next_row}:{last_col}{next_row}"
@@ -619,6 +662,35 @@ def fetch_job_description(page, url):
 
         desc = ""
 
+        # Workday renders the posting client-side well after domcontentloaded
+        # (the body is a near-empty shell at the 2s mark), and its description
+        # lives in a data-automation-id element the generic selectors below
+        # don't match. Wait for it explicitly and read it directly.
+        if "myworkdayjobs.com" in url.lower():
+            # Workday tenants also sit behind an intermittent Cloudflare
+            # "Just a moment..." check (checked live: same browser setup
+            # passes one load and is challenged the next), so give the
+            # check time to clear and retry the page once before giving up.
+            for attempt in range(2):
+                try:
+                    page.wait_for_selector("[data-automation-id='jobPostingDescription']", timeout=15000)
+                    desc = (page.inner_text("[data-automation-id='jobPostingDescription']") or "").strip()
+                    break
+                except Exception:
+                    desc = ""
+                    try:
+                        challenged = "just a moment" in (page.title() or "").lower()
+                    except Exception:
+                        challenged = True
+                    if attempt == 0:
+                        if challenged:
+                            print("      Workday security check showing — waiting, then retrying once...")
+                            time.sleep(5)
+                        try:
+                            page.goto(url, wait_until="domcontentloaded", timeout=20000)
+                        except Exception:
+                            pass
+
         # LinkedIn job pages: locate the "About the job" section by its heading
         # text rather than CSS classes. LinkedIn's job-view layout uses
         # build-hashed class names (e.g. "_4e88d095") that change between
@@ -661,8 +733,11 @@ def fetch_job_description(page, url):
             except Exception:
                 pass
 
-        # Extract job description — LinkedIn selectors first, then generic fallbacks
-        for selector in [
+        # Extract job description — LinkedIn selectors first, then generic fallbacks.
+        # Many ATS pages (Gem, Ashby, Lever...) render the posting client-side
+        # after domcontentloaded, so poll for a few seconds instead of reading
+        # once; the last-resort body text covers class names we don't know.
+        selectors = [
             # LinkedIn "About the job" section (classic layout)
             ".jobs-description__content",
             ".jobs-box__html-content",
@@ -671,14 +746,28 @@ def fetch_job_description(page, url):
             "div.jobs-description",
             # Generic
             "[class*='description']",
+            "[class*='jobPosting']",
+            "[class*='job-posting']",
             "article",
             "main",
-        ]:
-            el = page.query_selector(selector)
-            if el:
-                desc = el.inner_text().strip()
-                if len(desc) > 200:
-                    break
+        ]
+        for attempt in range(6):
+            for selector in selectors:
+                el = page.query_selector(selector)
+                if el:
+                    desc = el.inner_text().strip()
+                    if len(desc) > 200:
+                        break
+            if len(desc) > 200:
+                break
+            try:
+                body = (page.inner_text("body") or "").strip()
+            except Exception:
+                body = ""
+            if len(body) > 1500 and attempt >= 2:
+                desc = body
+                break
+            time.sleep(1.5)
 
         return desc[:8000] if desc else ""
 
@@ -879,8 +968,8 @@ Role:       {job.get('title')}
 Company:    {job.get('company')}
 Location:   {job.get('location')}
 Role type:  {role_type}
-Score:      {score}/10
-Assessment: {assessment}
+Score:      {f"{score}/10" if isinstance(score, (int, float)) else "not scored"}
+Assessment: {assessment or "(none — scoring was skipped, build the best-tailored resume you can)"}
 
 JOB DESCRIPTION:
 {job_description if job_description else "[Use title/company/role type to tailor]"}
@@ -1377,23 +1466,32 @@ def run_pipeline(jobs, test_scoring_only=False, resolve_apply_url=None):
                 continue
 
             # 2. Score + hard disqualification checks
-            print("      Scoring with Claude...")
-            # A Claude connection failure here shouldn't kill the whole run —
-            # skip just this job (not logged to the sheet, so dedup lets the
-            # next run retry it) and move on to the rest.
-            try:
-                score_data = score_job(client, job, jd, salary_minimum, preferred_locs, model=scoring_model)
-            except anthropic.APIError as e:
-                print(f"      Claude API error while scoring ({type(e).__name__}) — skipping this job, will retry next run")
-                print()
-                continue
+            skip_scoring = bool(job.get("_skip_scoring"))
+            if skip_scoring:
+                # Manual "resume only" mode: no Claude scoring call, no
+                # threshold or disqualifier checks — go straight to the build.
+                print("      Scoring skipped (resume-only mode)")
+                score_data = {"score": "N/A", "assessment": "Not scored (resume only)",
+                              "role_type": "other", "title_for_file": "Role"}
+            else:
+                print("      Scoring with Claude...")
+                # A Claude connection failure here shouldn't kill the whole run —
+                # skip just this job (not logged to the sheet, so dedup lets the
+                # next run retry it) and move on to the rest.
+                try:
+                    score_data = score_job(client, job, jd, salary_minimum, preferred_locs, model=scoring_model)
+                except anthropic.APIError as e:
+                    print(f"      Claude API error while scoring ({type(e).__name__}) — skipping this job, will retry next run")
+                    print()
+                    continue
             score             = score_data.get("score", 0)
             assessment        = score_data.get("assessment", "")
             salary_disqualify = score_data.get("salary_disqualify", False)
             loc_disqualify    = score_data.get("location_disqualify", False)
             disq_reason       = score_data.get("disqualify_reason", "")
 
-            print(f"      Score: {score}/10 -- {assessment}")
+            if not skip_scoring:
+                print(f"      Score: {score}/10 -- {assessment}")
 
             # Hard disqualifiers → Skips tab regardless of score
             if salary_disqualify or loc_disqualify:
@@ -1406,7 +1504,7 @@ def run_pipeline(jobs, test_scoring_only=False, resolve_apply_url=None):
             result = {**job, "score": score, "assessment": assessment, "resume_built": False, "drive_link": None}
 
             # 3. Build resume if score meets threshold (unless in test mode)
-            if score >= score_threshold:
+            if skip_scoring or score >= score_threshold:
                 # Re-check fresh against the sheet right before committing to a build —
                 # closes the race window where a concurrent/overlapping run logged this
                 # same job while this one was fetching the JD and scoring with Claude.
@@ -1435,7 +1533,7 @@ def run_pipeline(jobs, test_scoring_only=False, resolve_apply_url=None):
                     print(f"      Score >= {score_threshold} -- would build resume (skipped in test mode)")
                     log_job_to_sheet(job, score, assessment, tab_name="Applications")
                 else:
-                    print(f"      Score >= {score_threshold} -- building resume...")
+                    print("      Building resume..." if skip_scoring else f"      Score >= {score_threshold} -- building resume...")
 
                     # Same per-job guard as scoring: a connection failure here
                     # skips this job without writing it to the sheet, so the

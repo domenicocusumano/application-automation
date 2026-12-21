@@ -228,6 +228,11 @@
     transition: background 0.15s, opacity 0.15s; display: none; }
   #relogin-indeed-btn:hover { background: #ef4444; }
   #relogin-indeed-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  #relogin-ziprecruiter-btn { background: #f87171; color: #0f0f17; border: none; border-radius: 6px;
+    padding: 10px 20px; font-size: 14px; font-weight: 600; cursor: pointer;
+    transition: background 0.15s, opacity 0.15s; display: none; }
+  #relogin-ziprecruiter-btn:hover { background: #ef4444; }
+  #relogin-ziprecruiter-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
   #log, #manual-log {
     flex: 1;
@@ -418,19 +423,27 @@
       <span id="indeed-session-label">Checking Indeed session...</span>
       <button id="relogin-indeed-btn" onclick="startIndeedRelogin()">Re-login Indeed</button>
     </div>
+    <div class="session-control">
+      <div class="session-dot" id="ziprecruiter-session-dot"></div>
+      <span id="ziprecruiter-session-label">Checking ZipRecruiter session...</span>
+      <button id="relogin-ziprecruiter-btn" onclick="startZipRecruiterRelogin()">Re-login ZipRecruiter</button>
+    </div>
   </div>
   <div id="log"><span class="dim">Output will appear here...</span></div>
 </div>
 
 <div id="panel-manual" class="panel">
   <div class="run-controls">
-    <input type="text" id="manual-url-input" class="url-input" style="flex:1; min-width:300px"
-           placeholder="https://... paste a job posting URL">
+    <textarea id="manual-url-input" class="url-input" rows="3" style="flex:1; min-width:300px; resize:vertical"
+           placeholder="https://... paste one or more job posting URLs (one per line, or comma-separated)"></textarea>
+    <label style="display:flex; align-items:center; gap:6px; white-space:nowrap">
+      <input type="checkbox" id="manual-skip-scoring"> Skip scoring (just build resume)
+    </label>
     <button id="manual-run-btn" onclick="runManualUpload()">Analyze &amp; Add</button>
     <button id="manual-cancel-btn" onclick="cancelManualUpload()" style="display:none">Cancel</button>
     <span id="manual-status">Ready</span>
   </div>
-  <div class="field-desc" style="margin: 0 0 12px">Paste a link to a job posting you found yourself or someone sent you. It runs through the same scoring, threshold check, resume building, and Applications/Skips logging as the scrapers — just for this one URL.</div>
+  <div class="field-desc" style="margin: 0 0 12px">Paste a link to a job posting you found yourself or someone sent you. It runs through the same scoring, threshold check, resume building, and Applications/Skips logging as the scrapers — just for each URL you paste (one per line, or comma-separated; they run one after another).</div>
   <div id="manual-log"><span class="dim">Output will appear here...</span></div>
 </div>
 
@@ -561,10 +574,10 @@
     <div class="settings-section-title">LinkedIn</div>
     <div class="settings-field">
       <label class="checkbox-label">
-        <input type="checkbox" id="linkedin-enabled-cb">
+        <input type="checkbox" id="linkedin-enabled-cb" onchange="updateRunBtnState()">
         Enable LinkedIn scraper
       </label>
-      <div class="field-desc">Runs the LinkedIn Recommended feed (Phase 1) and keyword search (Phase 2). Uncheck to skip all LinkedIn scraping in the pipeline.</div>
+      <div class="field-desc">Runs the LinkedIn Recommended feed (Phase 1), your pasted search URL (Phase 2) and keyword search (Phase 3). Uncheck to skip all LinkedIn scraping in the pipeline.</div>
     </div>
     <div class="settings-subsection">
       <div class="settings-field">
@@ -575,8 +588,14 @@
         <div class="field-desc">Also scrapes the LinkedIn Top Applicant collection (Phase 0) before the Recommended feed. Requires LinkedIn Premium.</div>
       </div>
       <div class="settings-field">
+        <span class="field-label">Search URL</span>
+        <div class="field-desc">Optional (Phase 2). Paste a LinkedIn jobs search or collection URL — it's scraped page by page after the Recommended feed and before the keyword search. Leave blank to skip.</div>
+        <input type="text" id="linkedin-url-input" class="text-input-sm"
+               placeholder="https://www.linkedin.com/jobs/search/?keywords=...">
+      </div>
+      <div class="settings-field">
         <span class="field-label">Search term</span>
-        <div class="field-desc">Keywords used for the Phase 2 LinkedIn job search. Change this to broaden or narrow the types of roles LinkedIn returns.</div>
+        <div class="field-desc">Keywords used for the Phase 3 LinkedIn job search. Change this to broaden or narrow the types of roles LinkedIn returns.</div>
         <input type="text" id="linkedin-search-input" class="text-input-sm"
                placeholder="Product Manager">
       </div>
@@ -591,7 +610,7 @@
         <input type="checkbox" id="builtin-enabled-cb" onchange="updateRunBtnState()">
         Enable Built-in scraper
       </label>
-      <div class="field-desc">When enabled, Run Pipeline scrapes Built-in.com instead of LinkedIn — both cannot run simultaneously. The LinkedIn pipeline is skipped entirely.</div>
+      <div class="field-desc">When enabled, Run Pipeline also scrapes Built-in.com. Enabled sources run one after another until the Max candidates target is reached.</div>
     </div>
     <div class="settings-field">
       <span class="field-label">Search URL</span>
@@ -609,7 +628,7 @@
         <input type="checkbox" id="dynamite-enabled-cb" onchange="updateRunBtnState()">
         Enable Dynamite Jobs scraper
       </label>
-      <div class="field-desc">When enabled, Run Pipeline scrapes Dynamite Jobs instead of LinkedIn/Built-in — only one scraper runs per pipeline execution. No login required.</div>
+      <div class="field-desc">When enabled, Run Pipeline also scrapes Dynamite Jobs (after the other enabled sources, until the Max candidates target is reached). No login required.</div>
     </div>
     <div class="settings-field">
       <span class="field-label">Search URL</span>
@@ -627,13 +646,31 @@
         <input type="checkbox" id="indeed-enabled-cb" onchange="updateRunBtnState()">
         Enable Indeed scraper
       </label>
-      <div class="field-desc">When enabled, Run Pipeline scrapes Indeed instead of the others — only one scraper runs per pipeline execution. Candidates are scored with Claude, resumes are built for jobs above the score threshold, and results are written to the Google Sheet, same as the other scrapers. Without logging in, Indeed caps results to page 1 (~15 jobs) and gates the real "Apply on company site" URL behind its own sign-in wall — use <strong style="color:#a1a1aa">Re-login Indeed</strong> above to see more pages and resolve real apply URLs.</div>
+      <div class="field-desc">When enabled, Run Pipeline also scrapes Indeed (after the other enabled sources, until the Max candidates target is reached). Candidates are scored with Claude, resumes are built for jobs above the score threshold, and results are written to the Google Sheet, same as the other scrapers. Without logging in, Indeed caps results to page 1 (~15 jobs) and gates the real "Apply on company site" URL behind its own sign-in wall — use <strong style="color:#a1a1aa">Re-login Indeed</strong> above to see more pages and resolve real apply URLs.</div>
     </div>
     <div class="settings-field">
       <span class="field-label">Search URL</span>
       <div class="field-desc">Paste your indeed.com job search results page URL here.</div>
       <input type="text" id="indeed-url-input" class="url-input"
              placeholder="https://www.indeed.com/jobs?q=...&l=Remote">
+    </div>
+  </div>
+
+  <!-- ── ZipRecruiter ── -->
+  <div class="settings-section">
+    <div class="settings-section-title">ZipRecruiter</div>
+    <div class="settings-field">
+      <label class="checkbox-label">
+        <input type="checkbox" id="ziprecruiter-enabled-cb" onchange="updateRunBtnState()">
+        Enable ZipRecruiter scraper
+      </label>
+      <div class="field-desc">When enabled, Run Pipeline also scrapes ZipRecruiter (after the other enabled sources, until the Max candidates target is reached). Candidates are scored with Claude, resumes are built for jobs above the score threshold, and results are written to the Google Sheet, same as the other scrapers. 1-click apply jobs use the ZipRecruiter listing as both URLs; other jobs use the employer's apply address. ZipRecruiter blocks logged-out browsers behind a Cloudflare check — use <strong style="color:#a1a1aa">Re-login ZipRecruiter</strong> above first.</div>
+    </div>
+    <div class="settings-field">
+      <span class="field-label">Search URL</span>
+      <div class="field-desc">Paste your ziprecruiter.com job search results page URL here.</div>
+      <input type="text" id="ziprecruiter-url-input" class="url-input"
+             placeholder="https://www.ziprecruiter.com/jobs-search?search=...&location=...">
     </div>
   </div>
 
@@ -811,7 +848,7 @@
     const log       = document.getElementById('manual-log');
 
     if (!url) {
-      status.textContent = 'Paste a URL first';
+      status.textContent = 'Paste at least one URL';
       status.className = 'save-status error';
       return;
     }
@@ -823,7 +860,8 @@
     log.innerHTML = '';
 
     builtinVerifyPrompted = false;
-    manualEs = new EventSource('/manual-upload?url=' + encodeURIComponent(url));
+    manualEs = new EventSource('/manual-upload?url=' + encodeURIComponent(url) +
+      (document.getElementById('manual-skip-scoring').checked ? '&skip_scoring=true' : ''));
 
     manualEs.onmessage = (e) => {
       const line = e.data;
@@ -885,13 +923,15 @@
     const builtinEnabled = document.getElementById('builtin-enabled-cb').checked;
     const dynamiteEnabled = document.getElementById('dynamite-enabled-cb').checked;
     const indeedEnabled = document.getElementById('indeed-enabled-cb').checked;
+    const zipEnabled = document.getElementById('ziprecruiter-enabled-cb').checked;
 
     // Only LinkedIn's session is required to run — Built-in/Dynamite/Indeed
     // each show their own session indicator (see checkBuiltinSession() etc.)
     // but degrade gracefully without one (fewer results / listing-URL
     // fallback) rather than blocking the run, so this gate only applies when
-    // none of them are enabled (i.e. the LinkedIn scraper is what's about to run).
-    if (!builtinEnabled && !dynamiteEnabled && !indeedEnabled) {
+    // LinkedIn is enabled (or nothing else is, in which case it runs by default).
+    const linkedinEnabled = document.getElementById('linkedin-enabled-cb').checked;
+    if (linkedinEnabled || (!builtinEnabled && !dynamiteEnabled && !indeedEnabled && !zipEnabled)) {
       status.textContent = 'Checking session...';
       status.className = '';
       await checkSession();
@@ -968,6 +1008,10 @@
     return document.getElementById('dynamite-enabled-cb').checked;
   }
 
+  function zipActive() {
+    return document.getElementById('ziprecruiter-enabled-cb').checked;
+  }
+
   function indeedActive() {
     return document.getElementById('indeed-enabled-cb').checked;
   }
@@ -992,14 +1036,14 @@
         dot.className = 'session-dot invalid';
         label.textContent = 'Session expired — re-login required';
         relogin.style.display = 'inline-block';
-        if (!builtinActive() && !dynamiteActive() && !indeedActive()) runBtn.disabled = true;
+        if (!builtinActive() && !dynamiteActive() && !indeedActive() && !zipActive()) runBtn.disabled = true;
       }
     } catch (e) {
       sessionValid = false;
       dot.className = 'session-dot invalid';
       label.textContent = 'Could not check session';
       relogin.style.display = 'inline-block';
-      if (!builtinActive() && !dynamiteActive() && !indeedActive()) runBtn.disabled = true;
+      if (!builtinActive() && !dynamiteActive() && !indeedActive() && !zipActive()) runBtn.disabled = true;
     }
   }
 
@@ -1207,6 +1251,62 @@
     };
   }
 
+  async function checkZipRecruiterSession() {
+    const dot     = document.getElementById('ziprecruiter-session-dot');
+    const label   = document.getElementById('ziprecruiter-session-label');
+    const relogin = document.getElementById('relogin-ziprecruiter-btn');
+    dot.className = 'session-dot';
+    label.textContent = 'Checking ZipRecruiter session...';
+    try {
+      const r = await fetch('/check-ziprecruiter-session');
+      const data = await r.json();
+      if (data.valid) {
+        dot.className = 'session-dot valid';
+        label.textContent = 'ZipRecruiter session active';
+        relogin.style.display = 'none';
+      } else {
+        dot.className = 'session-dot invalid';
+        label.textContent = 'ZipRecruiter: ' + data.reason;
+        relogin.style.display = 'inline-block';
+      }
+    } catch (e) {
+      dot.className = 'session-dot invalid';
+      label.textContent = 'Could not check ZipRecruiter session';
+      relogin.style.display = 'inline-block';
+    }
+  }
+
+  let reloginZipEs = null;
+
+  function startZipRecruiterRelogin() {
+    if (reloginZipEs) return;
+    const reloginBtn = document.getElementById('relogin-ziprecruiter-btn');
+    const label      = document.getElementById('ziprecruiter-session-label');
+    const log        = document.getElementById('log');
+    reloginBtn.disabled = true;
+    label.textContent = 'Opening browser — log in to ZipRecruiter in the window that appeared...';
+    log.innerHTML = '';
+
+    reloginZipEs = new EventSource('/relogin-ziprecruiter');
+    reloginZipEs.onmessage = (e) => {
+      const line = e.data;
+      if (line === '[DONE]') {
+        reloginZipEs.close(); reloginZipEs = null;
+        reloginBtn.disabled = false;
+        checkZipRecruiterSession();
+        return;
+      }
+      log.innerHTML += esc(line) + '\n';
+      log.scrollTop = log.scrollHeight;
+      label.textContent = line;
+    };
+    reloginZipEs.onerror = () => {
+      reloginZipEs.close(); reloginZipEs = null;
+      reloginBtn.disabled = false;
+      label.textContent = 'Re-login failed — check terminal';
+    };
+  }
+
   // ── CONFIG ─────────────────────────────────────────────────────────────────
   let configLoaded = false;
 
@@ -1220,12 +1320,15 @@
       document.getElementById('top-applicant-cb').checked        = data.top_applicant;
       document.getElementById('linkedin-enabled-cb').checked     = data.linkedin_enabled ?? true;
       document.getElementById('linkedin-search-input').value     = data.linkedin_search_term || 'Product Manager';
+      document.getElementById('linkedin-url-input').value        = data.linkedin_url || '';
       document.getElementById('builtin-enabled-cb').checked      = data.builtin_enabled;
       document.getElementById('builtin-url-input').value         = data.builtin_url || '';
       document.getElementById('dynamite-enabled-cb').checked     = data.dynamite_enabled;
       document.getElementById('dynamite-url-input').value        = data.dynamite_url || '';
       document.getElementById('indeed-enabled-cb').checked       = data.indeed_enabled;
       document.getElementById('indeed-url-input').value          = data.indeed_url || '';
+      document.getElementById('ziprecruiter-enabled-cb').checked = data.ziprecruiter_enabled;
+      document.getElementById('ziprecruiter-url-input').value    = data.ziprecruiter_url || '';
       // Title Filters
       const titleKws   = data.title_keywords       || [];
       const exclTitles = data.excluded_titles      || [];
@@ -1246,7 +1349,7 @@
       document.getElementById('scoring-model-select').value        = data.scoring_model        || 'claude-sonnet-5';
       document.getElementById('resume-model-select').value         = data.resume_model         || 'claude-sonnet-5';
       document.getElementById('resume-output-format-select').value = data.resume_output_format || 'docx';
-      if (data.builtin_enabled || data.dynamite_enabled || data.indeed_enabled) {
+      if (data.builtin_enabled || data.dynamite_enabled || data.indeed_enabled || data.ziprecruiter_enabled) {
         document.getElementById('run-btn').disabled = false;
       }
       configLoaded = true;
@@ -1256,7 +1359,7 @@
   }
 
   function updateRunBtnState() {
-    if (builtinActive() || dynamiteActive() || indeedActive()) {
+    if (builtinActive() || dynamiteActive() || indeedActive() || zipActive()) {
       document.getElementById('run-btn').disabled = false;
     } else {
       checkSession();
@@ -1279,12 +1382,15 @@
     const topApplicant       = document.getElementById('top-applicant-cb').checked;
     const linkedinEnabled    = document.getElementById('linkedin-enabled-cb').checked;
     const linkedinSearchTerm = document.getElementById('linkedin-search-input').value.trim();
+    const linkedinUrl        = document.getElementById('linkedin-url-input').value.trim();
     const builtinEnabled     = document.getElementById('builtin-enabled-cb').checked;
     const builtinUrl         = document.getElementById('builtin-url-input').value.trim();
     const dynamiteEnabled    = document.getElementById('dynamite-enabled-cb').checked;
     const dynamiteUrl        = document.getElementById('dynamite-url-input').value.trim();
     const indeedEnabled      = document.getElementById('indeed-enabled-cb').checked;
     const indeedUrl          = document.getElementById('indeed-url-input').value.trim();
+    const zipEnabled         = document.getElementById('ziprecruiter-enabled-cb').checked;
+    const zipUrl             = document.getElementById('ziprecruiter-url-input').value.trim();
     // Title Filters
     const titleKeywords      = document.getElementById('title-keywords-input').value
                                  .split('\n').map(s => s.trim()).filter(Boolean);
@@ -1321,12 +1427,15 @@
           top_applicant:        topApplicant,
           linkedin_enabled:     linkedinEnabled,
           linkedin_search_term: linkedinSearchTerm,
+          linkedin_url:         linkedinUrl,
           builtin_enabled:      builtinEnabled,
           builtin_url:          builtinUrl,
           dynamite_enabled:     dynamiteEnabled,
           dynamite_url:         dynamiteUrl,
           indeed_enabled:       indeedEnabled,
           indeed_url:           indeedUrl,
+          ziprecruiter_enabled: zipEnabled,
+          ziprecruiter_url:     zipUrl,
           title_keywords:       titleKeywords,
           excluded_titles:      excludedTitles,
           excluded_title_words: excludedTitleWords,
@@ -1358,7 +1467,7 @@
   loadPrompt('background');
   loadResume();
   // Load config first so builtin-enabled state is known before checkSession touches runBtn.
-  (async () => { await loadConfig(); await checkSession(); await checkBuiltinSession(); await checkIndeedSession(); })();
+  (async () => { await loadConfig(); await checkSession(); await checkBuiltinSession(); await checkIndeedSession(); await checkZipRecruiterSession(); })();
 </script>
 </body>
 </html>

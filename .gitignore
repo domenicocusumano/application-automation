@@ -6,6 +6,8 @@ gdrive_token.json
 linkedin_session.json
 builtin_session.json
 indeed_session.json
+ziprecruiter_session.json
+ziprecruiter_debug.html
 
 # ── Personal config (copy config.example.json → config.json and fill in) ────
 config.json

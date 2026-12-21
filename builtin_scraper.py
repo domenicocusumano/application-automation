@@ -265,6 +265,12 @@ def check_builtin_session():
         now = time.time()
         if all(c.get("expires", -1) != -1 and c["expires"] < now for c in cookies):
             return False, "Session cookies expired — please re-login"
+        # The login itself lives in the short-lived BIX_AUTH* cookies; the
+        # long-lived SSESS/analytics cookies outlast it, so "not all expired"
+        # above stays true long after Built-in has actually logged us out.
+        auth = [c for c in cookies if c["name"].startswith("BIX_AUTH")]
+        if auth and all(c.get("expires", -1) != -1 and c["expires"] < now for c in auth):
+            return False, "Login cookies expired — please re-login"
         return True, "Session active"
     except Exception as e:
         return False, f"Could not read session file: {e}"
@@ -1012,7 +1018,7 @@ async def scrape_builtin(start_url: str, config: dict) -> List[dict]:
     title_keywords  = [k.lower() for k in config.get("title_keywords",       _DEFAULT_TITLE_KEYWORDS)]
     excl_titles     = [k.lower() for k in config.get("excluded_titles",      list(_DEFAULT_EXCLUDED_TITLES))]
     excl_words      = [k.lower() for k in config.get("excluded_title_words", list(_DEFAULT_EXCLUDED_TITLE_WORDS))]
-    max_candidates  = int(config.get("max_candidates") or MAX_CANDIDATES)
+    max_candidates  = int(os.environ.get("MAX_CANDIDATES_OVERRIDE") or config.get("max_candidates") or MAX_CANDIDATES)
 
     log(f"[Pipeline Settings — applied to all scrapers]")
     log(f"  Preferred locations : {preferred_locs}")
@@ -1266,6 +1272,11 @@ if __name__ == "__main__":
         _apply_url   = _job.get("apply_url") or _builtin_url
         _job["url"]          = _apply_url
         _job["linkedin_url"] = _builtin_url
+
+    from run_collected import collect_only_path, dump_candidates
+    if collect_only_path():
+        dump_candidates(_candidates, "builtin")
+        sys.exit(0)
 
     log("\n[Built-in] Handing off to resume pipeline...\n")
     from resume_pipeline import run_pipeline

@@ -7,6 +7,9 @@ Then open: http://localhost:8000
 import asyncio
 import json
 import os
+import re
+import tempfile
+import time
 from pathlib import Path
 from typing import List
 from docx import Document
@@ -123,12 +126,15 @@ async def get_config():
         "top_applicant":          config.get("top_applicant", False),
         "linkedin_enabled":       config.get("linkedin_enabled", True),
         "linkedin_search_term":   config.get("linkedin_search_term", ""),
+        "linkedin_url":           config.get("linkedin_url", ""),
         "builtin_enabled":        config.get("builtin_enabled", False),
         "builtin_url":            config.get("builtin_url", ""),
         "dynamite_enabled":       config.get("dynamite_enabled", False),
         "dynamite_url":           config.get("dynamite_url", ""),
         "indeed_enabled":         config.get("indeed_enabled", False),
         "indeed_url":             config.get("indeed_url", ""),
+        "ziprecruiter_enabled":   config.get("ziprecruiter_enabled", False),
+        "ziprecruiter_url":       config.get("ziprecruiter_url", ""),
         "title_keywords":         config.get("title_keywords",        _DEFAULT_TITLE_KEYWORDS),
         "excluded_titles":        config.get("excluded_titles",        _DEFAULT_EXCLUDED_TITLES),
         "excluded_title_words":   config.get("excluded_title_words",   _DEFAULT_EXCLUDED_TITLE_WORDS),
@@ -150,12 +156,15 @@ class ConfigBody(BaseModel):
     top_applicant: bool = False
     linkedin_enabled: bool = True
     linkedin_search_term: str = ""
+    linkedin_url: str = ""
     builtin_enabled: bool = False
     builtin_url: str = ""
     dynamite_enabled: bool = False
     dynamite_url: str = ""
     indeed_enabled: bool = False
     indeed_url: str = ""
+    ziprecruiter_enabled: bool = False
+    ziprecruiter_url: str = ""
     title_keywords: List[str] = []
     excluded_titles: List[str] = []
     excluded_title_words: List[str] = []
@@ -178,12 +187,15 @@ async def save_config(body: ConfigBody):
     config["top_applicant"]        = body.top_applicant
     config["linkedin_enabled"]     = body.linkedin_enabled
     config["linkedin_search_term"] = body.linkedin_search_term
+    config["linkedin_url"]         = body.linkedin_url
     config["builtin_enabled"]      = body.builtin_enabled
     config["builtin_url"]          = body.builtin_url
     config["dynamite_enabled"]     = body.dynamite_enabled
     config["dynamite_url"]         = body.dynamite_url
     config["indeed_enabled"]       = body.indeed_enabled
     config["indeed_url"]           = body.indeed_url
+    config["ziprecruiter_enabled"] = body.ziprecruiter_enabled
+    config["ziprecruiter_url"]     = body.ziprecruiter_url
     config["title_keywords"]       = body.title_keywords
     config["excluded_titles"]      = body.excluded_titles
     config["excluded_title_words"] = body.excluded_title_words
@@ -220,9 +232,17 @@ async def check_indeed_session():
     return JSONResponse({"valid": valid, "reason": reason})
 
 
+@app.get("/check-ziprecruiter-session")
+async def check_ziprecruiter_session():
+    from ziprecruiter_scraper import check_ziprecruiter_session as _check
+    valid, reason = _check()
+    return JSONResponse({"valid": valid, "reason": reason})
+
+
 _relogin_lock = asyncio.Lock()
 _relogin_builtin_lock = asyncio.Lock()
 _relogin_indeed_lock = asyncio.Lock()
+_relogin_ziprecruiter_lock = asyncio.Lock()
 _verify_builtin_lock = asyncio.Lock()
 
 
@@ -266,6 +286,11 @@ async def relogin_indeed():
     return _relogin_stream("relogin_indeed.py", _relogin_indeed_lock)
 
 
+@app.get("/relogin-ziprecruiter")
+async def relogin_ziprecruiter():
+    return _relogin_stream("relogin_ziprecruiter.py", _relogin_ziprecruiter_lock)
+
+
 @app.get("/verify-builtin")
 async def verify_builtin():
     # Reuses the same visible-browser subprocess+SSE plumbing as relogin — it
@@ -296,35 +321,81 @@ async def run_pipeline():
             return
         async with _run_lock:
             config = _read_config()
-            # Only one scraper runs per pipeline execution — the UI enforces
-            # "enable exactly one" client-side, but this priority order is the
-            # server-side tie-breaker if more than one flag is ever set.
+            # Every enabled source runs in turn. Each one's candidates count
+            # against the shared max_candidates budget, so later sources only
+            # run (and only ask for) whatever the earlier ones left over.
+            sources = []
+            if config.get("linkedin_enabled", True):
+                sources.append(("LinkedIn", ["python3", "-u", "job_scraper.py", "--resume"]))
+            if config.get("builtin_enabled", False):
+                sources.append(("Built-in", ["python3", "-u", "builtin_scraper.py"]))
+            if config.get("dynamite_enabled", False):
+                sources.append(("Dynamite", ["python3", "-u", "dynamite_scraper.py"]))
             if config.get("indeed_enabled", False):
-                cmd = ["python3", "-u", "indeed_scraper.py"]
-            elif config.get("dynamite_enabled", False):
-                cmd = ["python3", "-u", "dynamite_scraper.py"]
-            elif config.get("builtin_enabled", False):
-                cmd = ["python3", "-u", "builtin_scraper.py"]
-            else:
-                cmd = ["python3", "-u", "job_scraper.py", "--resume"]
-            # start_new_session=True puts this subprocess (and everything it
-            # spawns, e.g. Playwright's browser) in its own process group,
-            # detached from uvicorn's — so /cancel's terminate() below reliably
-            # kills the whole scraper run without depending on signal
-            # propagation through the server process.
-            _pipeline_proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                cwd=str(SCRIPT_DIR),
-                start_new_session=True,
-            )
+                sources.append(("Indeed", ["python3", "-u", "indeed_scraper.py"]))
+            if config.get("ziprecruiter_enabled", False):
+                sources.append(("ZipRecruiter", ["python3", "-u", "ziprecruiter_scraper.py"]))
+            if not sources:
+                sources.append(("LinkedIn", ["python3", "-u", "job_scraper.py", "--resume"]))
+
+            total_target = int(config.get("max_candidates") or 10)
+            remaining = total_target
+            code = 0
+            run_id = os.getpid() * 1000 + int(time.time()) % 1000
+            out_files = []
             try:
-                async for line in _pipeline_proc.stdout:
-                    text = line.decode(errors="replace").rstrip()
-                    yield f"data: {text}\n\n"
-                await _pipeline_proc.wait()
-                code = _pipeline_proc.returncode
+                for idx, (name, cmd) in enumerate(sources):
+                    if remaining <= 0:
+                        yield f"data: Target of {total_target} candidates reached — skipping {name} and any remaining sources.\n\n"
+                        break
+                    if len(sources) > 1:
+                        yield f"data: ══ Source {idx + 1}/{len(sources)}: {name} (up to {remaining} more candidates) ══\n\n"
+                    out_file = str(Path(tempfile.gettempdir()) / f"candidates_{run_id}_{idx}.json")
+                    out_files.append(out_file)
+                    env = {**os.environ, "MAX_CANDIDATES_OVERRIDE": str(remaining),
+                           "COLLECT_ONLY_FILE": out_file}
+                    # start_new_session=True puts this subprocess (and everything it
+                    # spawns, e.g. Playwright's browser) in its own process group,
+                    # detached from uvicorn's — so /cancel's terminate() below reliably
+                    # kills the whole scraper run without depending on signal
+                    # propagation through the server process.
+                    _pipeline_proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                        cwd=str(SCRIPT_DIR),
+                        env=env,
+                        start_new_session=True,
+                    )
+                    collected = 0
+                    async for line in _pipeline_proc.stdout:
+                        text = line.decode(errors="replace").rstrip()
+                        m = re.search(r"(?:Candidates collected|Total filtered candidates):\s*(\d+)", text)
+                        if m:
+                            collected = int(m.group(1))
+                        yield f"data: {text}\n\n"
+                    await _pipeline_proc.wait()
+                    code = _pipeline_proc.returncode
+                    remaining -= collected
+                    if code != 0:
+                        # Cancelled or crashed — don't carry on to other sources.
+                        if len(sources) > 1:
+                            yield f"data: {name} exited with code {code} — stopping.\n\n"
+                        break
+                if code == 0 and out_files:
+                    yield "data: \n\n"
+                    yield "data: ══ All sources scraped — scoring and building resumes for the combined list ══\n\n"
+                    _pipeline_proc = await asyncio.create_subprocess_exec(
+                        "python3", "-u", "run_collected.py", *out_files,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                        cwd=str(SCRIPT_DIR),
+                        start_new_session=True,
+                    )
+                    async for line in _pipeline_proc.stdout:
+                        yield f"data: {line.decode(errors='replace').rstrip()}\n\n"
+                    await _pipeline_proc.wait()
+                    code = _pipeline_proc.returncode
                 yield f"data: \n\n"
                 yield f"data: ── Process exited with code {code} ──\n\n"
                 yield "data: [DONE]\n\n"
@@ -335,9 +406,14 @@ async def run_pipeline():
                 # (still scoring/writing to the sheet) while _run_lock was
                 # released — letting a second Run click start an overlapping
                 # pass over the same candidates and write duplicate rows.
-                if _pipeline_proc.returncode is None:
+                if _pipeline_proc is not None and _pipeline_proc.returncode is None:
                     _pipeline_proc.terminate()
                 _pipeline_proc = None
+                for f in out_files:
+                    try:
+                        os.remove(f)
+                    except OSError:
+                        pass
 
     return StreamingResponse(
         stream(),
@@ -347,12 +423,14 @@ async def run_pipeline():
 
 
 @app.get("/manual-upload")
-async def manual_upload(url: str):
+async def manual_upload(url: str, skip_scoring: bool = False):
     global _pipeline_proc
 
     async def stream():
         global _pipeline_proc
-        if not url.strip():
+        # One URL per line, or comma/whitespace separated.
+        urls = [u for u in re.split(r"[\s,]+", url) if u]
+        if not urls:
             yield "data: [Manual] ERROR: No URL provided.\n\n"
             yield "data: [DONE]\n\n"
             return
@@ -364,8 +442,12 @@ async def manual_upload(url: str):
         # writing to the same sheet with the same already-applied dedup
         # check, so they can't safely run concurrently either.
         async with _run_lock:
+            # All URLs go to one manual_scraper run: it reads each in order,
+            # then hands the whole list to a single pipeline pass, so the log
+            # numbers jobs [1/N]..[N/N] and ends with one summary table.
             _pipeline_proc = await asyncio.create_subprocess_exec(
-                "python3", "-u", "manual_scraper.py", url,
+                "python3", "-u", "manual_scraper.py", *urls,
+                *(["--skip-scoring"] if skip_scoring else []),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 cwd=str(SCRIPT_DIR),
@@ -381,7 +463,7 @@ async def manual_upload(url: str):
                 yield f"data: ── Process exited with code {code} ──\n\n"
                 yield "data: [DONE]\n\n"
             finally:
-                if _pipeline_proc.returncode is None:
+                if _pipeline_proc and _pipeline_proc.returncode is None:
                     _pipeline_proc.terminate()
                 _pipeline_proc = None
 
